@@ -54,7 +54,7 @@ import org.apache.spark.sql.execution.datasources.FileFormat
 import org.apache.spark.sql.execution.exchange.ShuffleExchangeExec
 import org.apache.spark.sql.execution.joins.{BuildSideRelation, HashedRelationBroadcastMode, SortMergeJoinExec, SparkHashJoinUtils}
 import org.apache.spark.sql.execution.metric.SQLMetric
-import org.apache.spark.sql.execution.python.ArrowEvalPythonExec
+import org.apache.spark.sql.execution.python.{ArrowEvalPythonExec, ArrowEvalPythonUDTFShim, ColumnarArrowEvalPythonUDTFExec}
 import org.apache.spark.sql.execution.unsafe.UnsafeColumnarBuildSideRelation
 import org.apache.spark.sql.execution.utils.ExecUtil
 import org.apache.spark.sql.expression.{UDFExpression, UDFResolver, UserDefinedAggregateFunction}
@@ -143,8 +143,8 @@ class VeloxSparkPlanExecApi extends SparkPlanExecApi with Logging {
   }
 
   /**
-   * Map arithmetic expr to different functions: substraitExprName or try(checkArithmeticExprName)
-   * based on EvalMode.
+   * Map arithmetic expr to different functions based on EvalMode: substraitExprName by default,
+   * checkArithmeticExprName in ANSI mode, and Velox's try_ function in TRY mode.
    */
   override def genArithmeticTransformer(
       substraitExprName: String,
@@ -158,11 +158,23 @@ class VeloxSparkPlanExecApi extends SparkPlanExecApi with Logging {
         case _ =>
           throw new GlutenNotSupportException(s"$substraitExprName with try mode is not supported")
       }
-      // Offload to velox for only IntegralTypes.
-      GenericExpressionTransformer(
-        ExpressionMappings.expressionsMap(classOf[TryEval]),
-        Seq(GenericExpressionTransformer(checkArithmeticExprName, Seq(left, right), original)),
-        original)
+      // Offload to velox for only IntegralTypes. The try_ functions return NULL only when the
+      // operation overflows, so an error in an argument still throws, as in Spark.
+      original match {
+        case _: Add =>
+          GenericExpressionTransformer(ExpressionNames.TRY_ADD, Seq(left, right), original)
+        case _: Subtract =>
+          GenericExpressionTransformer(ExpressionNames.TRY_SUBTRACT, Seq(left, right), original)
+        case _: Multiply =>
+          GenericExpressionTransformer(ExpressionNames.TRY_MULTIPLY, Seq(left, right), original)
+        case _ =>
+          // TODO: Remove try(checkArithmeticExprName) and genTryArithmeticTransformer once Velox
+          // supports all relevant try_* functions.
+          GenericExpressionTransformer(
+            ExpressionMappings.expressionsMap(classOf[TryEval]),
+            Seq(GenericExpressionTransformer(checkArithmeticExprName, Seq(left, right), original)),
+            original)
+      }
     } else if (ExpressionUtils.withAnsiEvalMode(original)) {
       GenericExpressionTransformer(checkArithmeticExprName, Seq(left, right), original)
     } else {
@@ -216,7 +228,8 @@ class VeloxSparkPlanExecApi extends SparkPlanExecApi with Logging {
       expr: ArrayFilter): ExpressionTransformer = {
     expr.function match {
       // Transformer for array_compact.
-      case LambdaFunction(_: IsNotNull, _, _) =>
+      case LambdaFunction(IsNotNull(element: NamedLambdaVariable), Seq(variable), _)
+          if element.exprId == variable.exprId =>
         GenericExpressionTransformer(ExpressionNames.ARRAY_COMPACT, Seq(argument), expr)
       case _ => GenericExpressionTransformer(substraitExprName, Seq(argument, function), expr)
     }
@@ -652,9 +665,18 @@ class VeloxSparkPlanExecApi extends SparkPlanExecApi with Logging {
     }
 
     val conf = GlutenConfig.get
+    // Celeborn also auto-selects sort-based shuffle when the partitioning / output size crosses
+    // the same thresholds as the local columnar shuffle, so that wide / many-partition Celeborn
+    // jobs don't get stuck with the hash writer.
+    val preferSortShuffle = partitioning != SinglePartition &&
+      (partitioning.numPartitions >= GlutenConfig.get.columnarShuffleSortPartitionsThreshold ||
+        output.size >= GlutenConfig.get.columnarShuffleSortColumnsThreshold)
     // todo: remove isUseCelebornShuffleManager here
     if (conf.isUseCelebornShuffleManager) {
-      if (conf.celebornShuffleWriterType == ReservedKeys.GLUTEN_SORT_SHUFFLE_WRITER) {
+      if (
+        conf.celebornShuffleWriterType == ReservedKeys.GLUTEN_SORT_SHUFFLE_WRITER ||
+        preferSortShuffle
+      ) {
         if (conf.useCelebornRssSort) {
           RssSortShuffleWriterType
         } else if (partitioning != SinglePartition) {
@@ -667,11 +689,7 @@ class VeloxSparkPlanExecApi extends SparkPlanExecApi with Logging {
         HashShuffleWriterType
       }
     } else {
-      if (
-        partitioning != SinglePartition &&
-        (partitioning.numPartitions >= GlutenConfig.get.columnarShuffleSortPartitionsThreshold ||
-          output.size >= GlutenConfig.get.columnarShuffleSortColumnsThreshold)
-      ) {
+      if (preferSortShuffle) {
         SortShuffleWriterType
       } else {
         HashShuffleWriterType
@@ -719,6 +737,12 @@ class VeloxSparkPlanExecApi extends SparkPlanExecApi with Logging {
       child: SparkPlan,
       evalType: Int): SparkPlan = {
     ColumnarArrowEvalPythonExec(udfs, resultAttrs, child, evalType)
+  }
+
+  override def createColumnarArrowEvalPythonUDTFExec(plan: SparkPlan): SparkPlan = plan match {
+    case ArrowEvalPythonUDTFShim(udtf, requiredChildOutput, resultAttrs, child, evalType) =>
+      ColumnarArrowEvalPythonUDTFExec(udtf, requiredChildOutput, resultAttrs, child, evalType)
+    case other => other
   }
 
   /**
@@ -1036,7 +1060,8 @@ class VeloxSparkPlanExecApi extends SparkPlanExecApi with Logging {
                   case a: Attribute if buildAttrs.contains(a) =>
                     ConverterUtils.genColumnNameWithExprId(a)
                 }.toArray
-                val propagatesNulls = SparkShimLoader.getSparkShims.isNullIntolerant(cond)
+                val propagatesNulls =
+                  BroadcastHashJoinFilter.isNullOnNullBuildColumn(cond, buildAttrs)
                 (cols, propagatesNulls, true)
               case None =>
                 (Array.empty[String], false, false)
@@ -1417,6 +1442,7 @@ class VeloxSparkPlanExecApi extends SparkPlanExecApi with Logging {
       Sig[VeloxBloomFilterAggregate](ExpressionNames.BLOOM_FILTER_AGG),
       Sig[MapFilter](ExpressionNames.MAP_FILTER),
       Sig[AssertNotNull](ExpressionNames.ASSERT_NOT_NULL),
+      Sig[IncrementMetricCall](ExpressionNames.INCREMENT_METRIC),
       Sig[MonotonicallyIncreasingID](ExpressionNames.MONOTONICALLY_INCREASING_ID),
       // For test purpose.
       Sig[VeloxDummyExpression](VeloxDummyExpression.VELOX_DUMMY_EXPRESSION)
